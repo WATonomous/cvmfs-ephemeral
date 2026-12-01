@@ -34,6 +34,171 @@ MAX_REPO_SIZE_BYTES = int(os.environ.get("MAX_REPO_SIZE_BYTES", "0"))
 PATH_BLACKLIST = [TTL_FILENAME]
 
 
+STORAGE_ROOT = Path("/srv/cvmfs")  # where a repository's stored objects, catalogs and manifests live
+# Clients refuse a manifest whose revision is at or below the highest they have seen, or whose timestamp is older than
+# the newest they have seen. Every start creates a new repository, so each publish first records its revision and
+# time on the keys volume, which outlives the pod: one file per server lifetime, so two pods at once (a forced
+# deletion) can never lower what the other recorded; a start takes the maximum over all of them. The names are fixed
+# and have no key suffix, so neither cvmfs_server nor clients take them for keys.
+REVISION_DIR = Path("/etc/cvmfs/keys")
+REVISION_PREFIX = "cvmfs-ephemeral-revision-"
+LIFETIME = os.urandom(8).hex()        # this process's record file
+RATCHET_WARNING_S = 3600
+RECORD_LIMIT = 2 ** 53                # a value at or above it is damage: cvmfs_server takes revisions below 2^63
+FIRST_PUBLISH_WAIT_S = 2              # a restart within the second of the last publish must not reuse its revision
+PROCESS_START = time.monotonic()
+last_revision = 0                     # the highest revision recorded or published, as this process knows it
+last_timestamp = 0                    # the latest publish time recorded, as this process knows it
+records_loaded = False                # each process (init-cvmfs-repo, start-server, any CLI command) loads them itself
+
+
+def clock_behind_reason(seconds: int) -> str:
+    """Why nothing is published: a manifest signed now would carry a timestamp older than one the nodes have seen."""
+    return (f"clock_behind_last_publish: the server's clock is {seconds} s behind its last publish, and nodes refuse a "
+            f"manifest older than one they have seen; publishing resumes by itself in {seconds} s, when the clock "
+            f"passes it")
+
+
+def read_record_file(path: Path):
+    """(revision, timestamp) from one record file, or None (logged) if it cannot be read or is not one."""
+    try:
+        fields = dict(line.split(None, 1) for line in path.read_text().splitlines()
+                      if line.strip() and not line.startswith("#"))
+        revision, timestamp = int(fields["revision"]), int(fields["timestamp"])
+        if not (0 <= revision < RECORD_LIMIT and 0 <= timestamp < RECORD_LIMIT):
+            raise ValueError(f"out of range: revision {revision}, timestamp {timestamp}")
+        return revision, timestamp
+    except (OSError, UnicodeDecodeError, ValueError, KeyError) as error:
+        logger.error(f"Ignoring the revision record {path}: {error!r}")
+        return None
+
+
+def record_files():
+    try:
+        return sorted(path for path in REVISION_DIR.glob(REVISION_PREFIX + "*") if not path.name.endswith(".tmp"))
+    except OSError as error:
+        logger.error(f"Cannot list the revision records in {REVISION_DIR} ({error}); using the clock alone")
+        return []
+
+
+def load_revision_records():
+    """At a process's start: the maximum revision and timestamp over every lifetime's record (zeros, logged, if there
+    are none), never below what this process already knows."""
+    global last_revision, last_timestamp, records_loaded
+    records_loaded = True
+    records = [record for record in map(read_record_file, record_files()) if record is not None]
+    if not records:
+        logger.warning(f"No usable revision record in {REVISION_DIR}; revisions and the guard rest on the clock alone")
+    last_revision = max([last_revision] + [revision for revision, _ in records])
+    last_timestamp = max([last_timestamp] + [timestamp for _, timestamp in records])
+    ahead = last_revision + 1 - int(time.time())
+    if ahead > RATCHET_WARNING_S:
+        logger.warning(f"The recorded revision is {ahead} s ahead of the clock: until the clock passes it, the record "
+                       f"alone keeps nodes accepting new revisions (an earlier clock-ahead episode?)")
+
+
+def write_revision_record(revision: int, timestamp: int) -> bool:
+    """Atomically writes this lifetime's record; logs and returns False on failure."""
+    path = REVISION_DIR / (REVISION_PREFIX + LIFETIME)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, ("# cvmfs-ephemeral: a later publish must be above this revision and not before this time\n"
+                          f"revision {revision}\ntimestamp {timestamp}\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)
+        directory = os.open(REVISION_DIR, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as error:
+        logger.error(f"REVISION RECORD UNWRITABLE: {path} ({error}); publishing anyway, so a start with the clock "
+                     f"behind could publish a revision the nodes refuse")
+        return False
+    return True
+
+
+def load_revision_records_once():
+    """The pod runs init-cvmfs-repo and start-server as two processes, and every route is also a CLI command: whichever
+    process publishes or guards first loads the records from disk; nothing is assumed from another process."""
+    if not records_loaded:
+        load_revision_records()
+
+
+def clock_behind_last_publish() -> int:
+    """Seconds the wall clock is behind the last recorded publish (0 when it is not)."""
+    load_revision_records_once()
+    return max(0, last_timestamp - int(time.time()))
+
+
+def refuse_while_clock_behind():
+    """Answers a mutation with 503 while a publish would be refused by the nodes for its timestamp."""
+    behind = clock_behind_last_publish()
+    if behind:
+        logger.warning(f"GUARD ACTIVE, refusing a change: {clock_behind_reason(behind)}")
+        raise HTTPException(status_code=503, detail=clock_behind_reason(behind),
+                            headers={"Retry-After": str(behind + 1)})
+
+
+def manifest_field(repo_name: str, key: bytes) -> int:
+    """One numeric line of the repository's current manifest, /srv/cvmfs/<repo>/.cvmfspublished (S: its revision,
+    T: the time it was signed), or 0 if it cannot be read."""
+    try:
+        for line in (STORAGE_ROOT / repo_name / ".cvmfspublished").read_bytes().split(b"\n"):
+            if line == b"--":
+                break
+            if line.startswith(key):
+                return int(line[1:])
+    except (OSError, ValueError) as error:
+        logger.error(f"Cannot read {key.decode()} from the manifest of repo `{repo_name}`: {error}")
+    return 0
+
+
+def published_revision(repo_name: str) -> int:
+    return manifest_field(repo_name, b"S")
+
+
+def publish(repo_name: str):
+    """Publishes the open transaction at revision max(clock, last + 1), after recording that revision and the time
+    (record first: a crash in between leaves the record above every published revision). A record that cannot be
+    written is logged, never a refusal. While the clock is behind the last publish, aborts and answers 503 instead."""
+    global last_revision, last_timestamp
+    load_revision_records_once()
+    if clock_behind_last_publish():
+        subprocess.run(["cvmfs_server", "abort", repo_name, "-f"], check=False)
+        refuse_while_clock_behind()
+    now = int(time.time())
+    revision = max(now, last_revision + 1, published_revision(repo_name) + 1)
+    last_revision, last_timestamp = revision, max(last_timestamp, now)
+    write_revision_record(last_revision, last_timestamp)
+    subprocess.run(["cvmfs_server", "publish", "-n", str(revision), repo_name], check=True)
+    # The nodes hold the manifest's own timestamp, signed at the end of the publish, so the guard must too.
+    signed = manifest_field(repo_name, b"T")
+    if not 0 <= signed < RECORD_LIMIT:
+        logger.error(f"Ignoring the signed time {signed} of repo `{repo_name}`'s manifest: out of range")
+    elif signed > last_timestamp:
+        last_timestamp = signed
+        write_revision_record(last_revision, last_timestamp)
+
+
+def publish_first_revision(repo_name: str):
+    """The start's publish, above every lifetime's record and at least FIRST_PUBLISH_WAIT_S after the process
+    started. While the clock is behind the last recorded publish it publishes nothing: the server starts and refuses
+    changes with the reason. Housekeeping skips a fresh repository (it has no ttl.json yet), so the first publish
+    after the clock passes the recorded time is the first upload's; until then nodes keep the revision they have."""
+    load_revision_records()
+    if clock_behind_last_publish():
+        logger.warning(f"GUARD ACTIVE, not publishing at start: {clock_behind_reason(clock_behind_last_publish())}")
+        return
+    time.sleep(max(0.0, PROCESS_START + FIRST_PUBLISH_WAIT_S - time.monotonic()))
+    subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
+    publish(repo_name)
+
+
 def get_target_size(path: Path) -> int:
     """Get the total size of a file or directory in bytes."""
     if path.is_file():
@@ -192,6 +357,9 @@ def init_cvmfs_repo(
     if res.returncode != 0:
         sys.exit(f"Failed to restart cvmfs-gateway service (exit code: {res.returncode})")
 
+    # A fresh repository starts at revision 1; jump above anything clients may have seen.
+    publish_first_revision(repo_name)
+
     print(f"Successfully initialized CVMFS repo: {repo_name}")
     print(f"The public key is available via HTTP at GET /cvmfs-meta/{repo_name}.pub")
 
@@ -202,6 +370,7 @@ async def fastapi_lifespan(app: FastAPI):
     i.e. it allows us to run code when the app starts and stops.
     """
     try:
+        load_revision_records()     # this process's own view of the records, before any route or job publishes
         scheduler.start()
         # Run housekeeping every minute
         scheduler.add_job(housekeeping, CronTrigger.from_crontab("* * * * *"))
@@ -239,6 +408,7 @@ def upload(
     expires_at = time.time() + ttl_s
     ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
 
+    refuse_while_clock_behind()
     with transaction_lock:
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
@@ -283,7 +453,7 @@ def upload(
 
         # publish transaction
         publish_start = time.perf_counter()
-        subprocess.run(["cvmfs_server", "publish", repo_name], check=True)
+        publish(repo_name)
         publish_end = time.perf_counter()
 
         logger.info(f"Published transaction for repo: {repo_name} with file: {file.filename} (content_type: {file.content_type}). Took {publish_end - publish_start:.2f}s. Expires at: {expires_at}")
@@ -312,6 +482,7 @@ def update_ttl(repo_name: str, file_name: str, ttl_s: int):
 
     ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
 
+    refuse_while_clock_behind()
     with transaction_lock:
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
@@ -331,7 +502,7 @@ def update_ttl(repo_name: str, file_name: str, ttl_s: int):
             raise HTTPException(status_code=500, detail=f"Failed to update TTL for file: {file_name}: {e}")
 
         # publish transaction
-        subprocess.run(["cvmfs_server", "publish", repo_name], check=True)
+        publish(repo_name)
         notify(repo_name)
 
     return {"filename": file_name, "ttl_s": ttl_s}
@@ -373,6 +544,7 @@ def delete(repo_name: str, target_name: str):
 
     ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
 
+    refuse_while_clock_behind()
     with transaction_lock:
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
@@ -398,7 +570,7 @@ def delete(repo_name: str, target_name: str):
             raise HTTPException(status_code=500, detail="Failed to delete file")
 
         # publish transaction
-        subprocess.run(["cvmfs_server", "publish", repo_name], check=True)
+        publish(repo_name)
         notify(repo_name)
 
     return {"target_name": target_name}
@@ -415,6 +587,11 @@ def clean(repo_name: str):
     if not ttl_path.exists():
         logger.info(f"No TTL file found in repo: {repo_name}. Skipping clean up.")
         return {"message": "No TTL file found. Skipping clean up."}
+
+    behind = clock_behind_last_publish()
+    if behind:
+        logger.warning(f"GUARD ACTIVE, skipping the clean-up publish: {clock_behind_reason(behind)}")
+        return {"message": f"Skipped: {clock_behind_reason(behind)}"}
 
     cleaned = 0
     errors = 0
@@ -450,7 +627,7 @@ def clean(repo_name: str):
             raise HTTPException(status_code=500, detail=f"Failed to clean up expired files: {e}")
 
         # publish transaction
-        subprocess.run(["cvmfs_server", "publish", repo_name], check=True)
+        publish(repo_name)
         notify(repo_name)
 
     msg = f"Cleaned up {cleaned} expired files in repo: {repo_name}. Errors: {errors}"

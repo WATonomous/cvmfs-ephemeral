@@ -36,33 +36,6 @@ jobs:
           username: ${{ env.REGISTRY_USER }}
           password: ${{ env.REGISTRY_PASSWORD }}
 
-      # MARK: publisher image
-      - name: Extract metadata (tags, labels) for publisher
-        id: publisher-meta
-        uses: docker/metadata-action@c4ee3adeed93b1fa6a762f209fb01608c1a22f1e
-        with:
-          images: ${{ env.IMAGE_REGISTRY }}/${{ env.IMAGE_NAME }}
-          flavor: |
-            suffix=-publisher
-          tags: |
-            type=schedule
-            type=ref,event=branch
-            type=ref,event=tag
-            type=ref,event=pr
-            type=sha,format=long
-
-      - name: Build and push publisher image
-        uses: docker/build-push-action@91df6b874e498451163feb47610c87c4a218c1ee
-        with:
-          context: .
-          target: publisher
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            DOCKER_METADATA_OUTPUT_JSON
-          tags: ${{ steps.publisher-meta.outputs.tags }}
-          labels: ${{ steps.publisher-meta.outputs.labels }}
-
       # MARK: server image
       - name: Extract metadata (tags, labels) for server
         id: server-meta
@@ -78,14 +51,31 @@ jobs:
             type=ref,event=pr
             type=sha,format=long
 
-      - name: Build and push server image
+      - name: Build the server image
+        id: build
         uses: docker/build-push-action@91df6b874e498451163feb47610c87c4a218c1ee
         with:
           context: .
           target: server
           platforms: linux/amd64
-          push: true
+          load: true
           build-args: |
             DOCKER_METADATA_OUTPUT_JSON
           tags: ${{ steps.server-meta.outputs.tags }}
           labels: ${{ steps.server-meta.outputs.labels }}
+
+      # The check takes the image by ID, and exactly that image is pushed, so what is pushed is what was checked.
+      - name: Check that the image is production's plus the new main.py
+        run: bash server/tests/check-image.sh "${{ steps.build.outputs.imageid }}"
+
+      - name: Push the checked image
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          TAGS: ${{ steps.server-meta.outputs.tags }}
+        run: |
+          set -o pipefail -o errexit -o nounset
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            [ "$(docker image inspect --format '{{.Id}}' "$tag")" = "$IMAGE_ID" ]
+            docker push "$tag"
+          done <<< "$TAGS"
