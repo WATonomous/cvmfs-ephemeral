@@ -14,6 +14,26 @@ Coming soon:
 - [ ] Better documentation
 - [x] Automatic [whitelist re-signing](https://cvmfs.readthedocs.io/en/stable/apx-security.html#signature-details)
 
+### The image
+
+This branch is a fallback: production's image (pinned by digest in the `Dockerfile`) with only `server/src/main.py`
+replaced. It is not rebuilt from source, because an unpinned rebuild installs newer CVMFS and Python packages than
+production runs. `server/tests/check-image.sh <image ID>` checks that the image differs from production only in
+`/app/main.py`: one added layer holding exactly `app/` (directory 0755) and `app/main.py` (regular file 0644), both
+owned 0:0, with no extended attributes. `server/tests/check-image-negatives.sh
+<image ID>` checks that the check passes that image and fails production and five tampered images. The image is
+amd64 only, like production.
+
+Clients refuse a manifest whose revision is at or below the highest they have seen, or whose timestamp is older than
+the newest. Every start creates a new repository, so every publish uses revision max(clock, last + 1) and first
+records that revision and the time in `/etc/cvmfs/keys/cvmfs-ephemeral-revision-<lifetime>` (the keys volume outlives
+the pod; a start takes the maximum over every lifetime's file). A record that is missing, unreadable or unwritable is
+logged and the clock is used; the start never refuses. While the clock is behind the last recorded publish, changes
+are answered 503 `clock_behind_last_publish` with the time left, and publishing resumes by itself.
+The server never deletes these files (about 100 bytes per start); do not delete them by hand either: they only ever
+raise the maximum, and deleting the newest can let a start with the clock behind lock the nodes out.
+`server/tests/test_start_revision.py` tests the rule.
+
 ### Manual Testing
 
 #### Server
@@ -56,35 +76,6 @@ docker exec -it cvmfs sh -c "while true; do date; ls -alh /cvmfs/cvmfs-server.ex
 
 docker exec -it cvmfs tail -f /var/log/cvmfs.log
 ```
-
-#### Publisher
-
-The [publisher](https://cvmfs.readthedocs.io/en/stable/cpt-repository-gateway.html#publisher-configuration) can be used to publish new data to the CVMFS server.
-
-```bash
-docker-compose run cvmfs-publisher
-```
-
-The arguments `--tmpfs /var/spool/cvmfs` is used to avoid the following error. Bind mounting this also works.
-> Mounting CernVM-FS Storage... (overlayfs) mount: /cvmfs/cvmfs.cluster.watonomous.ca: wrong fs type, bad option, bad superblock on overlay_cvmfs.cluster.watonomous.ca, missing codepage or helper program, or other error.
-
-```bash
-cvmfs_server mkfs -w http://thor-slurm1.cluster.watonomous.ca:8080/cvmfs/cvmfs-server.example.local \
-    -u gw,/srv/cvmfs/cvmfs-server.example.local/data/txn,http://thor-slurm1.cluster.watonomous.ca:4929/api/v1 \
-    -k /tmp/imported-keys/ -o $(whoami) cvmfs-server.example.local
-```
-
-Then perform `cvmfs_server transaction` like normal:
-
-```bash
-cvmfs_server transaction
-echo "Hello, World! $(date)" > /cvmfs/cvmfs-server.example.local/hello-$(date +%s).txt
-cvmfs_server publish
-
-# optional: notify clients
-cvmfs_swissknife notify -p -u http://thor-slurm1.cluster.watonomous.ca:4929/api/v1 -r http://thor-slurm1.cluster.watonomous.ca:8080/cvmfs/cvmfs-server.example.local
-```
-
 
 ### Notifications
 
