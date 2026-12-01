@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import re
 import shutil
 import string
 import subprocess
@@ -27,9 +28,11 @@ set_up_logging()
 
 TTL_FILENAME = "ttl.json"
 DEFAULT_TTL_S = 7200
-# Maximum total size of user-uploaded content per repo, in bytes.
+# Maximum bytes a repo may store (its objects, catalogs and manifests under /srv/cvmfs/<repo>), in bytes.
 # Set via MAX_REPO_SIZE_BYTES env var. 0 means no limit.
 MAX_REPO_SIZE_BYTES = int(os.environ.get("MAX_REPO_SIZE_BYTES", "0"))
+# Maximum number of names per repo; the soonest to expire are evicted beyond it. 0 means no limit.
+MAX_NAMES = int(os.environ.get("MAX_NAMES", "60"))
 
 PATH_BLACKLIST = [TTL_FILENAME]
 
@@ -199,66 +202,96 @@ def publish_first_revision(repo_name: str):
     publish(repo_name)
 
 
-def get_target_size(path: Path) -> int:
-    """Get the total size of a file or directory in bytes."""
-    if path.is_file():
-        return path.stat().st_size
+CVMFS_ROOT = Path("/cvmfs")      # where a repository's tree is mounted (read-write during a transaction)
+
+
+def is_plain_repo_name(repo_name: str) -> bool:
+    """A DNS-style name, safe to join to a directory: letters, digits, dots and hyphens, not starting with a dot."""
+    return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", repo_name) is not None
+
+
+def get_allocated_size(path: Path) -> int:
+    """The bytes a directory tree occupies on its filesystem, as `du -s --block-size=1` counts them: allocated blocks
+    of every entry, each inode once, symlinks not followed."""
     total = 0
-    for f in path.rglob("*"):
-        if f.is_file():
-            total += f.stat().st_size
+    seen = set()
+    for directory, subdirectories, files in os.walk(path):
+        for name in [directory] + [os.path.join(directory, entry) for entry in subdirectories + files]:
+            info = os.lstat(name)
+            if (info.st_dev, info.st_ino) not in seen:
+                seen.add((info.st_dev, info.st_ino))
+                total += info.st_blocks * 512
     return total
 
 
-def evict_to_fit(repo_name: str, max_size: int):
+def get_stored_size(repo_name: str) -> int:
+    """What the repository physically stores: CVMFS keeps each distinct file once, however many images contain it."""
+    return get_allocated_size(STORAGE_ROOT / repo_name)
+
+
+def eviction_order(ttl_obj: dict, keep: str) -> list:
+    """The names to evict first: soonest to expire first, never `keep` (the upload that was just published)."""
+    return sorted((name for name in ttl_obj if name != keep), key=lambda name: ttl_obj[name]["expires_at"])
+
+
+def collect_garbage(repo_name: str):
+    """Free the objects of removed names now. Garbage collection keeps the current and the previous revision, so an
+    empty publish first moves the previous revision past the removal. Must be called with the transaction lock held."""
+    subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
+    publish(repo_name)
+    subprocess.run(["cvmfs_server", "gc", "-r", "0", "-f", repo_name], check=True)
+
+
+def evict_until_within_limits(repo_name: str, max_size: int, max_names: int, keep: str) -> int:
     """
-    Evict the oldest files (by expires_at) until the total size of
-    user-uploaded content is within max_size. Must be called within
-    a CVMFS transaction.
+    After an upload is published: while the repository stores more than max_size bytes or holds more than max_names
+    names (0: no limit), evict the name soonest to expire (never `keep`), one per publish, measuring again after each.
+    Over the byte limit, what earlier removals left is freed first. Eviction goes on until both limits hold: the byte
+    limit bounds the pod's memory, and the name limit bounds how many evictions one upload can need.
+    Must be called with the transaction lock held, outside a transaction.
     """
-    repo_path = Path(f"/cvmfs/{repo_name}")
-    ttl_path = repo_path / TTL_FILENAME
+    ttl_path = CVMFS_ROOT / repo_name / TTL_FILENAME
 
-    if not ttl_path.exists():
+    def names() -> dict:
+        return json.loads(ttl_path.read_text()) if ttl_path.exists() else {}
+
+    def over(stored: int, count: int) -> bool:
+        return (max_size > 0 and stored > max_size) or (max_names > 0 and count > max_names)
+
+    stored = get_stored_size(repo_name)
+    if not over(stored, len(names())):
         return 0
-
-    ttl_obj = json.loads(ttl_path.read_text())
-
-    # Calculate sizes for each tracked file
-    file_sizes = {}
-    total_size = 0
-    for target_name in ttl_obj:
-        target_path = repo_path / target_name
-        if target_path.exists():
-            size = get_target_size(target_path)
-            file_sizes[target_name] = size
-            total_size += size
-
-    if total_size <= max_size:
-        return 0
-
-    # Sort by expires_at ascending (evict soonest-to-expire first)
-    sorted_targets = sorted(ttl_obj.keys(), key=lambda t: ttl_obj[t]["expires_at"])
-
+    if max_size > 0 and stored > max_size:
+        collect_garbage(repo_name)
+        stored = get_stored_size(repo_name)
     evicted = 0
-    for target_name in sorted_targets:
-        if total_size <= max_size:
+    while over(stored, len(names())):
+        ttl_obj = names()
+        candidates = eviction_order(ttl_obj, keep)
+        if not candidates:
+            logger.warning(f"Repo `{repo_name}` stores {stored} bytes in {len(ttl_obj)} names, over its limits "
+                           f"({max_size} bytes, {max_names} names), with nothing left to evict")
             break
-
-        target_path = repo_path / target_name
-        if target_path.exists():
-            size = file_sizes.get(target_name, 0)
+        target_name = candidates[0]
+        subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
+        try:
+            target_path = CVMFS_ROOT / repo_name / target_name
             if target_path.is_dir():
                 shutil.rmtree(target_path)
-            else:
+            elif target_path.exists():
                 target_path.unlink()
-            total_size -= size
-            evicted += 1
-            logger.info(f"Evicted `{target_name}` ({size / 1024 / 1024:.1f} MiB) from repo `{repo_name}` to stay within size limit")
-
-        del ttl_obj[target_name]
-
-    ttl_path.write_text(json.dumps(ttl_obj))
+            del ttl_obj[target_name]
+            ttl_path.write_text(json.dumps(ttl_obj))
+        except Exception:
+            subprocess.run(["cvmfs_server", "abort", repo_name, "-f"], check=False)
+            raise
+        publish(repo_name)
+        notify(repo_name)
+        collect_garbage(repo_name)
+        evicted += 1
+        before, stored = stored, get_stored_size(repo_name)
+        logger.info(f"Evicted `{target_name}` from repo `{repo_name}`: stored {before} -> {stored} bytes, "
+                    f"{len(ttl_obj)} names (limits {max_size} bytes, {max_names} names)")
     return evicted
 
 @app.command()
@@ -281,6 +314,9 @@ def init_cvmfs_repo(
 
     Docs: https://cvmfs.readthedocs.io/en/stable/cpt-repo.html
     """
+    if not is_plain_repo_name(repo_name):
+        sys.exit(f"Refusing to start: repo name {repo_name!r} is not a plain DNS-style name (letters, digits, dots and "
+                 "hyphens, not starting with a dot); paths under /srv/cvmfs and /cvmfs are built from it")
     print(f"Initializing CVMFS repo: {repo_name}")
 
     repo_config_path = Path(f"/etc/cvmfs/repositories.d/{repo_name}/server.conf")
@@ -306,6 +342,10 @@ def init_cvmfs_repo(
     # If we don't clean this, cvmfs_server mkfs will fail with error:
     # "<repo_name> is not based on the newest published revision"
     shutil.rmtree(f"/var/spool/cvmfs/{repo_name}", ignore_errors=True)
+
+    # Remove the objects a previous container of this pod left in /srv/cvmfs/<repo_name> (an in-memory volume that
+    # survives a container restart): the new repository cannot reach them, and they would count against the size limit.
+    shutil.rmtree(STORAGE_ROOT / repo_name, ignore_errors=True)
 
     # Run cvmfs_server mkfs
     res = subprocess.run(
@@ -425,6 +465,9 @@ def upload(
 
             if unpack:
                 docker_unpack(file.file, dest)
+                # Its own nested catalog: the root catalog, which every client downloads on every publish, stays small
+                # however many images the repository holds, and a client loads an image's catalog only to read it.
+                (dest / ".cvmfscatalog").touch()
             else:
                 # Upload file
                 with dest.open("wb") as f:
@@ -438,12 +481,6 @@ def upload(
             ttl_path.write_text(json.dumps(ttl_obj))
 
             logger.info(f"Uploaded file: {file.filename} (content_type: {file.content_type}). Took {upload_end - upload_start:.2f}s")
-
-            # Evict oldest files if repo exceeds size limit
-            if MAX_REPO_SIZE_BYTES > 0:
-                evicted = evict_to_fit(repo_name, MAX_REPO_SIZE_BYTES)
-                if evicted > 0:
-                    logger.info(f"Evicted {evicted} file(s) from repo `{repo_name}` to stay within {MAX_REPO_SIZE_BYTES / 1024 / 1024 / 1024:.1f} GiB limit")
         except Exception as e:
             logger.error(f"Failed to upload file: {file.filename} (content_type: {file.content_type})")
             logger.exception(e)
@@ -459,6 +496,18 @@ def upload(
         logger.info(f"Published transaction for repo: {repo_name} with file: {file.filename} (content_type: {file.content_type}). Took {publish_end - publish_start:.2f}s. Expires at: {expires_at}")
 
         notify(repo_name)
+
+        # Evict the names soonest to expire while the repository is over its size or name limit. The upload is
+        # already published, so a failure here is logged and the upload still succeeds.
+        if MAX_REPO_SIZE_BYTES > 0 or MAX_NAMES > 0:
+            try:
+                evicted = evict_until_within_limits(repo_name, MAX_REPO_SIZE_BYTES, MAX_NAMES, keep=file.filename)
+                if evicted > 0:
+                    logger.info(f"Evicted {evicted} file(s) from repo `{repo_name}` to stay within {MAX_REPO_SIZE_BYTES / 1024 / 1024 / 1024:.1f} GiB and {MAX_NAMES} names")
+            except Exception as e:
+                logger.error(f"Failed to evict from repo `{repo_name}` after uploading {file.filename}")
+                logger.exception(e)
+                subprocess.run(["cvmfs_server", "abort", repo_name, "-f"], check=False)
 
     return {
         "filename": file.filename,
