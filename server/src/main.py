@@ -437,19 +437,21 @@ def upload(
     if file.filename in PATH_BLACKLIST:
         raise HTTPException(status_code=400, detail=f"Filename {file.filename} is not allowed")
 
+    repo_path = CVMFS_ROOT / repo_name
     # check if repo exists
-    if not Path(f"/cvmfs/{repo_name}").exists():
+    if not repo_path.exists():
         raise HTTPException(status_code=404, detail=f"Repo {repo_name} does not exist")
 
-    dest = Path(f"/cvmfs/{repo_name}/{file.filename}")
-    if not overwrite and dest.exists():
-        raise HTTPException(status_code=409, detail=f"File {file.filename} already exists")
-
-    expires_at = time.time() + ttl_s
-    ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
+    dest = repo_path / file.filename
+    ttl_path = repo_path / TTL_FILENAME
 
     refuse_while_clock_behind()
     with transaction_lock:
+        if not overwrite and dest.exists():
+            raise HTTPException(status_code=409, detail=f"File {file.filename} already exists")
+
+        expires_at = time.time() + ttl_s
+
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
 
@@ -525,20 +527,20 @@ def update_ttl(repo_name: str, file_name: str, ttl_s: int):
     if file_name in PATH_BLACKLIST:
         raise HTTPException(status_code=400, detail=f"Filename {file_name} is not allowed")
 
-    file_path = Path(f"/cvmfs/{repo_name}/{file_name}")
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail=f"File {file_name} does not exist in repo {repo_name}")
-
-    ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
+    file_path = CVMFS_ROOT / repo_name / file_name
+    ttl_path = CVMFS_ROOT / repo_name / TTL_FILENAME
 
     refuse_while_clock_behind()
     with transaction_lock:
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail=f"File {file_name} does not exist in repo {repo_name}")
+
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
 
         try:
             # Update TTL
-            ttl_obj = json.loads(ttl_path.read_text())
+            ttl_obj = json.loads(ttl_path.read_text()) if ttl_path.exists() else {}
             ttl_obj[file_name] = {"expires_at": time.time() + ttl_s}
             ttl_path.write_text(json.dumps(ttl_obj))
 
@@ -587,14 +589,14 @@ def delete(repo_name: str, target_name: str):
     if target_name in PATH_BLACKLIST:
         raise HTTPException(status_code=400, detail=f"Target `{target_name}` is not allowed")
 
-    target_path = Path(f"/cvmfs/{repo_name}/{target_name}")
-    if not target_path.exists():
-        raise HTTPException(status_code=404, detail=f"File {target_name} does not exist in repo {repo_name}")
-
-    ttl_path = Path(f"/cvmfs/{repo_name}/{TTL_FILENAME}")
+    target_path = CVMFS_ROOT / repo_name / target_name
+    ttl_path = CVMFS_ROOT / repo_name / TTL_FILENAME
 
     refuse_while_clock_behind()
     with transaction_lock:
+        if not target_path.exists():
+            raise HTTPException(status_code=404, detail=f"File {target_name} does not exist in repo {repo_name}")
+
         # start transaction
         subprocess.run(["cvmfs_server", "transaction", repo_name], check=True)
 
@@ -606,8 +608,8 @@ def delete(repo_name: str, target_name: str):
                 target_path.unlink()
 
             # Update TTL
-            ttl_obj = json.loads(ttl_path.read_text())
-            del ttl_obj[target_name]
+            ttl_obj = json.loads(ttl_path.read_text()) if ttl_path.exists() else {}
+            ttl_obj.pop(target_name, None)
             ttl_path.write_text(json.dumps(ttl_obj))
 
             logger.info(f"Deleted file: {target_name} from repo: {repo_name}")
